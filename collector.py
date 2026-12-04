@@ -1,0 +1,215 @@
+# -*- coding: utf-8 -*-
+"""常驻收集器：持续监听剪映，把每次加密前的明文草稿按 timeline id 落盘。
+
+用法: python -u collector.py [秒数]
+输出: %LOCALAPPDATA%\\JYDraftCache\\<timeline_id>.draft_content.json + index.json
+
+环境变量:
+  JY_DRAFT_CACHE  自定义缓存目录
+  JY_PROCESS      监听的进程名，逗号分隔（默认 jianyingpro.exe,capcut.exe）
+"""
+import json
+import os
+import sys
+import time
+
+try:
+    import frida
+except ImportError:
+    print("缺少依赖 frida，请先执行:  python -m pip install frida")
+    raise SystemExit(1)
+
+# 打包成 exe 后控制台默认是 GBK 代码页，中文会乱码；启动时切到 UTF-8
+if getattr(sys, "frozen", False):
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        ctypes.windll.kernel32.SetConsoleCP(65001)
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# 进程名可配置：国内版剪映是 JianyingPro.exe，国际版 CapCut 是 CapCut.exe
+PROC_NAMES = {
+    n.strip().lower()
+    for n in (os.environ.get("JY_PROCESS") or "jianyingpro.exe,capcut.exe").split(",")
+    if n.strip()
+}
+
+JS = r"""
+const MOD = "videoeditor.dll";
+const TARGETS = [
+  ["enc", "?encrypt@EncryptUtils@lvve@@QEAA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBV34@@Z"],
+  ["dec", "?decrypt@EncryptUtils@lvve@@QEAA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBV34@0AEA_N@Z"]
+];
+
+function readSs(p) {
+  try {
+    if (p.isNull()) return null;
+    const size = p.add(16).readU64().toNumber();
+    if (size === 0 || size > 64 * 1024 * 1024) return null;
+    const cap = p.add(24).readU64().toNumber();
+    var data;
+    if (size <= 15 && cap < 16) data = new Uint8Array(p.readByteArray(size));
+    else {
+      const ptr = p.readPointer();
+      if (ptr.isNull()) return null;
+      data = new Uint8Array(ptr.readByteArray(size));
+    }
+    return { size: size, bytes: Array.from(data) };
+  } catch (e) { return null; }
+}
+
+var mod = Process.getModuleByName(MOD);
+var pid = Process.id;
+var hooked = [];
+
+TARGETS.forEach(function (t) {
+  var name = t[0], sym = t[1];
+  var a = mod.findExportByName(sym);
+  if (a === null) return;
+  hooked.push(name);
+  Interceptor.attach(a, {
+    onEnter: function (args) {
+      // 两个入口的入参都在 args[1]（this 在 args[0]，sret 在 args[1] 之后的位置可能不同）
+      for (var i = 1; i <= 2; i++) {
+        var s = readSs(args[i]);
+        if (s && s.bytes.length > 200 && s.bytes[0] === 0x7b) {
+          send({ type: "plain", pid: pid, fn: name, bytes: s.bytes });
+        }
+      }
+    }
+  });
+});
+
+send({ type: "info", pid: pid, msg: "ready: " + hooked.join(","),
+       warn: hooked.length === 0 ? "该版本未找到 EncryptUtils 符号，可能是新版本改了 ABI" : null });
+"""
+
+
+def main():
+    # 不传参数 = 一直运行（交给别人部署时的默认形态）；传秒数则到时退出
+    seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    # 与 vlog-narrator 的 lib/jianying.mjs 约定的明文缓存目录保持一致
+    outdir = os.environ.get("JY_DRAFT_CACHE") or os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "JYDraftCache"
+    )
+    os.makedirs(outdir, exist_ok=True)
+    print(f"明文缓存目录: {outdir}", flush=True)
+    index_path = os.path.join(outdir, "index.json")
+    index = {}
+    if os.path.exists(index_path):
+        try:
+            index = json.load(open(index_path, encoding="utf-8"))
+        except Exception:
+            index = {}
+
+    dev = frida.get_local_device()
+    hooked = {}
+    stats = {"runs": 0, "saved": 0, "dup": 0}
+
+    def handle(raw, pid, fn):
+        try:
+            text = raw.decode("utf-8-sig", errors="strict")
+            obj = json.loads(text)
+        except Exception:
+            return
+        if not isinstance(obj, dict):
+            return
+        if not ("tracks" in obj and "materials" in obj):
+            return
+        did = str(obj.get("id") or "").strip()
+        if not did:
+            return
+        stats["runs"] += 1
+        if did in index:
+            stats["dup"] += 1
+            return
+        fn_out = os.path.join(outdir, f"{did}.draft_content.json")
+        with open(fn_out, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        index[did] = {
+            "file": os.path.basename(fn_out),
+            "bytes": len(raw),
+            "new_version": obj.get("new_version"),
+            "tracks": len(obj.get("tracks", [])),
+            "videos": len(obj.get("materials", {}).get("videos", [])),
+            "texts": len(obj.get("materials", {}).get("texts", [])),
+            "audios": len(obj.get("materials", {}).get("audios", [])),
+            "duration": obj.get("duration"),
+            "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with open(index_path, "w", encoding="utf-8") as f:
+            json.dump(index, f, ensure_ascii=False, indent=2)
+        stats["saved"] += 1
+        print(f"  *** 新草稿 {len(raw)}B id={did} tracks={index[did]['tracks']} "
+              f"videos={index[did]['videos']} texts={index[did]['texts']}", flush=True)
+
+    def make_handler(pid):
+        def on_msg(msg, data):
+            if msg["type"] == "error":
+                return
+            if msg["type"] != "send":
+                return
+            p = msg["payload"]
+            if p.get("type") == "info":
+                print(f"  [pid {pid}] {p['msg']}", flush=True)
+                if p.get("warn"):
+                    print(f"  [pid {pid}] 警告: {p['warn']}", flush=True)
+            elif p.get("type") == "plain":
+                handle(bytes(p["bytes"]), p["pid"], p["fn"])
+        return on_msg
+
+    def scan():
+        cur = set()
+        for p in dev.enumerate_processes():
+            if p.name.lower() not in PROC_NAMES:
+                continue
+            cur.add(p.pid)
+            if p.pid in hooked:
+                continue
+            try:
+                s = dev.attach(p.pid)
+                sc = s.create_script(JS)
+                sc.on("message", make_handler(p.pid))
+                sc.load()
+                hooked[p.pid] = (s, sc)
+            except Exception:
+                pass
+        for pid in [x for x in hooked if x not in cur]:
+            hooked.pop(pid, None)
+            print(f"  [pid {pid}] 退出，移除", flush=True)
+
+    limit = f"{seconds} 秒" if seconds > 0 else "直到手动关闭"
+    print(f"收集器已启动（{limit}）。在剪映里保存草稿即可自动截获明文。", flush=True)
+    print("提示：保持本窗口开启；关闭窗口即停止收集。", flush=True)
+    t0 = time.time()
+    while (seconds <= 0) or (time.time() - t0 < seconds):
+        try:
+            scan()
+            if int(time.time() - t0) % 30 < 5:
+                print(f"   [{int(time.time()-t0)}s] 进程 {len(hooked)}，已收 {stats['saved']} 份", flush=True)
+                time.sleep(4)
+            time.sleep(3)
+        except KeyboardInterrupt:
+            break
+    print(f"结束：新收 {stats['saved']} 份，重复跳过 {stats['dup']} 次", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n已停止")
+    except Exception as exc:
+        print(f"\n运行出错: {exc}")
+        raise
+    finally:
+        # 打包成 exe 后双击运行时，留住窗口便于查看报错
+        if getattr(sys, "frozen", False):
+            try:
+                input("按回车退出…")
+            except Exception:
+                pass

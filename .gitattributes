@@ -1,0 +1,11 @@
+# 统一按 LF 存储，检出时由各平台决定
+* text=auto eol=lf
+
+# Windows 批处理必须是 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制
+*.exe binary
+*.dll binary
+*.pyz binary

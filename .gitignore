@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller 中间产物（dist/ 里的 exe 要提交，保留）
+build/
+*.spec
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# 本机缓存（切勿提交，含真实工程内容）
+captured/
+*.draft_content.json
+!examples/**/*.json
