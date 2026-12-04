@@ -1,0 +1,16 @@
+{
+  "name": "jydraft-inject",
+  "version": "1.0.0",
+  "description": "定位剪映草稿库、读取明文草稿、注入字幕并登记到剪映首页（零 npm 依赖）",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./jianying": "./jianying.mjs",
+    "./core": "./core.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

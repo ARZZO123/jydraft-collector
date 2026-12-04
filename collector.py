@@ -8,6 +8,7 @@
   JY_DRAFT_CACHE  自定义缓存目录
   JY_PROCESS      监听的进程名，逗号分隔（默认 jianyingpro.exe,capcut.exe）
 """
+import hashlib
 import json
 import os
 import sys
@@ -88,6 +89,81 @@ send({ type: "info", pid: pid, msg: "ready: " + hooked.join(","),
 """
 
 
+def content_hash(obj):
+    """按内容判重用的指纹。 JSON 键顺序/空格变化不算改动，字段变了才算。"""
+    canonical = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def atomic_write(path, text):
+    """先写临时文件再替换，避免写一半被关掉导致缓存/索引损坏。"""
+    tmp = path + ".tmp-" + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def apply_capture(raw, pid, fn, outdir, index, index_path, stats):
+    """处理一次截获：按内容指纹判重，内容变了就覆盖同一 id 的缓存。"""
+    try:
+        text = raw.decode("utf-8-sig", errors="strict")
+        obj = json.loads(text)
+    except Exception:
+        return
+    if not isinstance(obj, dict):
+        return
+    if not ("tracks" in obj and "materials" in obj):
+        return
+    did = str(obj.get("id") or "").strip()
+    if not did:
+        return
+    stats["runs"] += 1
+    digest = content_hash(obj)
+    fn_out = os.path.join(outdir, f"{did}.draft_content.json")
+    old = index.get(did) or {}
+
+    # 同一个 timeline id 会被反复保存，不能因为 id 出现过就跳过：
+    # 那样缓存永远停在首次截获的版本，后续剪辑全丢失。
+    # 只有「内容指纹一致且缓存文件还在」才算真重复。
+    if old.get("sha256") == digest and os.path.exists(fn_out):
+        stats["dup"] += 1
+        return
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    is_update = bool(old)
+    entry = {
+        "file": os.path.basename(fn_out),
+        "bytes": len(raw),
+        "sha256": digest,
+        "new_version": obj.get("new_version"),
+        "tracks": len(obj.get("tracks", [])),
+        "videos": len(obj.get("materials", {}).get("videos", [])),
+        "texts": len(obj.get("materials", {}).get("texts", [])),
+        "audios": len(obj.get("materials", {}).get("audios", [])),
+        "duration": obj.get("duration"),
+        "captured_at": now,
+        "first_captured_at": old.get("first_captured_at") or now,
+        "rev": int(old.get("rev") or 0) + 1,
+    }
+    # 先写草稿再写索引：索引里的 sha256 永远对应盘上的那份明文
+    atomic_write(fn_out, json.dumps(obj, ensure_ascii=False))
+    index[did] = entry
+    atomic_write(index_path, json.dumps(index, ensure_ascii=False, indent=2))
+
+    if is_update:
+        stats["updated"] += 1
+    else:
+        stats["saved"] += 1
+    label = "更新草稿" if is_update else "新草稿"
+    print(f"  *** {label} {len(raw)}B id={did} rev={entry['rev']} "
+          f"tracks={entry['tracks']} videos={entry['videos']} texts={entry['texts']}",
+          flush=True)
+
+
+
+
 def main():
     # 不传参数 = 一直运行（交给别人部署时的默认形态）；传秒数则到时退出
     seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 0
@@ -107,44 +183,10 @@ def main():
 
     dev = frida.get_local_device()
     hooked = {}
-    stats = {"runs": 0, "saved": 0, "dup": 0}
+    stats = {"runs": 0, "saved": 0, "updated": 0, "dup": 0}
 
     def handle(raw, pid, fn):
-        try:
-            text = raw.decode("utf-8-sig", errors="strict")
-            obj = json.loads(text)
-        except Exception:
-            return
-        if not isinstance(obj, dict):
-            return
-        if not ("tracks" in obj and "materials" in obj):
-            return
-        did = str(obj.get("id") or "").strip()
-        if not did:
-            return
-        stats["runs"] += 1
-        if did in index:
-            stats["dup"] += 1
-            return
-        fn_out = os.path.join(outdir, f"{did}.draft_content.json")
-        with open(fn_out, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False)
-        index[did] = {
-            "file": os.path.basename(fn_out),
-            "bytes": len(raw),
-            "new_version": obj.get("new_version"),
-            "tracks": len(obj.get("tracks", [])),
-            "videos": len(obj.get("materials", {}).get("videos", [])),
-            "texts": len(obj.get("materials", {}).get("texts", [])),
-            "audios": len(obj.get("materials", {}).get("audios", [])),
-            "duration": obj.get("duration"),
-            "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        with open(index_path, "w", encoding="utf-8") as f:
-            json.dump(index, f, ensure_ascii=False, indent=2)
-        stats["saved"] += 1
-        print(f"  *** 新草稿 {len(raw)}B id={did} tracks={index[did]['tracks']} "
-              f"videos={index[did]['videos']} texts={index[did]['texts']}", flush=True)
+        apply_capture(raw, pid, fn, outdir, index, index_path, stats)
 
     def make_handler(pid):
         def on_msg(msg, data):
@@ -189,12 +231,14 @@ def main():
         try:
             scan()
             if int(time.time() - t0) % 30 < 5:
-                print(f"   [{int(time.time()-t0)}s] 进程 {len(hooked)}，已收 {stats['saved']} 份", flush=True)
+                print(f"   [{int(time.time()-t0)}s] 进程 {len(hooked)}，"
+                      f"新收 {stats['saved']} 份，更新 {stats['updated']} 次", flush=True)
                 time.sleep(4)
             time.sleep(3)
         except KeyboardInterrupt:
             break
-    print(f"结束：新收 {stats['saved']} 份，重复跳过 {stats['dup']} 次", flush=True)
+    print(f"结束：新收 {stats['saved']} 份，更新 {stats['updated']} 次，"
+          f"内容未变跳过 {stats['dup']} 次", flush=True)
     return 0
 
 

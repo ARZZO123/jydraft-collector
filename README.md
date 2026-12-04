@@ -9,6 +9,10 @@
 - 不修改剪映、不修改任何草稿文件
 - 剪映升级通常不影响（只要 DLL 导出符号不变）
 
+拿到明文之后要「写回去」的话，仓库里还带了一个独立的 Node 模块
+[`jydraft-inject/`](jydraft-inject/README.md)：自动定位草稿库、读明文草稿、
+复制原草稿只追加字幕轨、登记进剪映首页。零 npm 依赖，可单独拷走使用。
+
 ---
 
 ## 工作原理
@@ -33,7 +37,7 @@ flowchart LR
 
 实现上用 [Frida](https://frida.re/) attach 到剪映进程，在
 `lvve::EncryptUtils::encrypt` / `decrypt` 上挂钩，检查入参是不是一份以 `{` 开头、
-同时含 `tracks` 和 `materials` 的草稿 JSON，是就按 timeline id 存一份。
+同时含 `tracks` 和 `materials` 的草稿 JSON，是就按 timeline id 存一份；同一 id 后续再保存时按内容变化覆盖更新。
 
 ### 试过但走不通的路（省得你再踩）
 
@@ -87,6 +91,11 @@ python -u collector.py 600      # 只运行 600 秒
 `pyJianYingDraft` 之类的库可以直接解析。
 
 **索引**：同目录下还有 `index.json`，记录已收集草稿的 id、轨道数、素材数、时长、收集时间。
+
+**同一个草稿会持续更新**：判重按内容指纹（`sha256`），不是按 id。
+同一 timeline id 被再次保存时，只要内容变了就覆盖缓存，`index.json` 里的 `rev` 加一、
+`captured_at` / `first_captured_at` 分别记录本次和首次截获时间；内容完全没变才跳过。
+因此后续剪辑能持续同步，不会永远停在第一次截获的版本。
 
 ### `timeline_id` 怎么取（最容易踩的坑）
 
