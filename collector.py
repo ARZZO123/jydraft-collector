@@ -144,7 +144,8 @@ def apply_capture(raw, pid, fn, outdir, index, index_path, stats):
         "audios": len(obj.get("materials", {}).get("audios", [])),
         "duration": obj.get("duration"),
         "captured_at": now,
-        "first_captured_at": old.get("first_captured_at") or now,
+        # v1.0 的索引只有 captured_at，迁移时别把"首次收集时间"丢掉
+        "first_captured_at": old.get("first_captured_at") or old.get("captured_at") or now,
         "rev": int(old.get("rev") or 0) + 1,
     }
     # 先写草稿再写索引：索引里的 sha256 永远对应盘上的那份明文

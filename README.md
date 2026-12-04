@@ -202,6 +202,19 @@ python -m PyInstaller --onefile --noconfirm --clean --name JYDraftCollector --co
 
 ---
 
+## 开发与测试
+
+判重与落盘逻辑抽在 `apply_capture()` 里，可脱离剪映、也不依赖 frida 做回归测试
+（缺 frida 时测试会用占位模块顶替）：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+覆盖：首次写入、同一内容跳过且不刷时间戳、键序变化不误判为新版本、
+**编辑后覆盖缓存**、多次保存 `rev` 递增、v1.0 老索引迁移并保留首次收集时间、
+缓存文件被删后重建、非法载荷忽略、原子写不留临时文件、索引指纹与盘上明文一致。
+
 ## 排错
 
 | 现象 | 原因 | 处理 |
